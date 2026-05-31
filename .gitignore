@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# API keys & secrets
+llm_config.json
+.env
+
+# Cache & index
+.cache/
+.codegraph/
+
+# Claude Code
+.claude/
+.agents/
+.mcp.json
+skills-lock.json
+resume.md
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

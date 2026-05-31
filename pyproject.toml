@@ -1,0 +1,13 @@
+[project]
+name = "cc-stock"
+version = "0.1.0"
+description = "Wyckoff Method stock structure analyzer for A-shares"
+requires-python = ">=3.13"
+dependencies = [
+    "streamlit",
+    "plotly",
+    "pandas",
+    "numpy",
+    "asharehub",
+    "anthropic",
+]
