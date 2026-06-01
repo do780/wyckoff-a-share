@@ -926,6 +926,10 @@ def determine_phase(
     structure_type = _classify_structure_type(
         trend, tr, is_accumulation_path, True, tr_quality,
     )
+    if current_phase == Phase.FAILED_ACCUMULATION.value:
+        structure_type = MarketStructure.FAILED_ACCUMULATION.value
+    elif current_phase == Phase.FAILED_REDISTRIBUTION.value:
+        structure_type = MarketStructure.FAILED_REDISTRIBUTION.value
 
     # ─── Alternative Interpretation ────────────────────────────
     alternative = _build_alternative(

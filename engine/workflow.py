@@ -66,62 +66,92 @@ def _post_process(
           volume/structure/follow-through features → L2 context →
           L3 context doc → L4 LLM → weekly penalty → cache.
     """
+    _run_projection_and_invalidation(output, df, tr, events, trailing_direction)
+    _run_l1_features(output, df, tr, events)
+    _run_context_layers(output, ts_code, enable_llm)
+    _finalize_output(output, ts_code, use_cache)
+    return output
+
+
+def _run_projection_and_invalidation(
+    output: WorkflowOutput, df: pd.DataFrame, tr, events, trailing_direction: int,
+) -> None:
+    """Run cause/effect/invalidation and mutate output in place."""
     phase = output.phase
     current_price = float(df["close"].iloc[-1])
 
-    # Step 5: Cause
     cause = estimate_cause(tr, events, df, phase)
     output.cause = cause
 
-    # Step 6: Effect
     effect = project_effect(phase, cause, tr, current_price, df)
     output.effect = effect
 
-    # Step 7: Invalidation
     invalidation = assess_invalidation(phase, tr, events, current_price)
     output.invalidation = invalidation
+    _apply_invalidation_trigger(output, invalidation, current_price)
+    _apply_target_reached_trailing_stop(
+        output, invalidation, effect, df, current_price, trailing_direction,
+    )
 
-    # Check invalidation trigger
-    if invalidation.status == "active" and current_price > 0:
-        triggered, new_phase = check_invalidation_triggered(
-            invalidation, current_price, phase.current,
-        )
-        if triggered:
-            invalidation.triggered = True
-            invalidation.triggered_phase = new_phase
-            phase.previous_phase = phase.current
-            phase.current = new_phase
-            phase.is_failed = True
-            phase.transition_event = f"invalidation_triggered: {invalidation.reason}"
-            output.status = "failed"
 
-    # Auto-expire when target reached
-    if (invalidation.status == "active"
-            and effect and effect.progress_pct >= 99.0
-            and not invalidation.triggered):
-        invalidation.status = "expired"
-        invalidation.reason = f"{invalidation.reason} (目标已达成)"
-        direction = trailing_direction or (1 if phase.current in (Phase.MARKUP.value, Phase.ACCUMULATION.value) else -1)
-        _set_trailing_invalidation(invalidation, df, current_price, direction)
+def _apply_invalidation_trigger(output: WorkflowOutput, invalidation, current_price: float) -> None:
+    phase = output.phase
+    if invalidation.status != "active" or current_price <= 0:
+        return
 
-    # L1 Features
+    triggered, new_phase = check_invalidation_triggered(
+        invalidation, current_price, phase.current,
+    )
+    if not triggered:
+        return
+
+    invalidation.triggered = True
+    invalidation.triggered_phase = new_phase
+    phase.previous_phase = phase.current
+    phase.current = new_phase
+    phase.is_failed = True
+    phase.transition_event = f"invalidation_triggered: {invalidation.reason}"
+    output.status = "failed"
+
+
+def _apply_target_reached_trailing_stop(
+    output: WorkflowOutput, invalidation, effect, df: pd.DataFrame,
+    current_price: float, trailing_direction: int,
+) -> None:
+    if (invalidation.status != "active"
+            or not effect
+            or effect.progress_pct < 99.0
+            or invalidation.triggered):
+        return
+
+    invalidation.status = "expired"
+    invalidation.reason = f"{invalidation.reason} (目标已达成)"
+    phase = output.phase
+    direction = trailing_direction or (
+        1 if phase.current in (Phase.MARKUP.value, Phase.ACCUMULATION.value) else -1
+    )
+    _set_trailing_invalidation(invalidation, df, current_price, direction)
+
+
+def _run_l1_features(output: WorkflowOutput, df: pd.DataFrame, tr, events) -> None:
+    phase = output.phase
     output.volume_features = compute_volume_features(df, tr, events)
     output.structure_features = compute_structure_features(df, tr)
     output.event_candidates = identify_event_candidates(df, tr)
     output.follow_through_features = compute_follow_through(df, tr, events, phase)
 
-    # L2 → L3 → L4
+
+def _run_context_layers(output: WorkflowOutput, ts_code: str, enable_llm: bool) -> None:
     structural_ctx = build_structural_context(output)
     output.context_document = generate_context_document(output, structural_ctx)
     if enable_llm:
         output.llm_reasoning = reason_with_llm(output.context_document, ts_code)
 
-    _apply_weekly_risk_penalty(output)
 
+def _finalize_output(output: WorkflowOutput, ts_code: str, use_cache: bool) -> None:
+    _apply_weekly_risk_penalty(output)
     if use_cache:
         save_cache(ts_code, output)
-
-    return output
 
 
 def _make_phase_result(
@@ -221,6 +251,161 @@ def _set_trailing_invalidation(invalidation, df, current_price, direction):
             invalidation.distance_pct = round((new_price - current_price) / current_price * 100, 2)
 
 
+def _handle_breakout_pre_gate(
+    output: WorkflowOutput, df: pd.DataFrame, trend, env, tr, current_price: float,
+    ts_code: str, enable_llm: bool, use_cache: bool,
+) -> WorkflowOutput | None:
+    """Handle decisive breakouts before the normal regime-specific flow."""
+    if not tr.found:
+        return None
+
+    adx = env.adx_14 if env else 0
+    has_directional_move = adx > 22 and trend.direction in ("uptrend", "downtrend")
+    price_below_support = current_price < tr.support * 0.97
+    price_above_resistance = current_price > tr.resistance * 1.03
+
+    if price_below_support and trend.direction == "downtrend" and has_directional_move:
+        events = identify_events(df, tr)
+        output.trading_range = tr
+        output.events = events
+        ca = _build_confidence_axes(events, trend, tr, df, False, current_price)
+        output.phase = _make_phase_result(
+            Phase.MARKDOWN.value, MarketEnvironment.TRENDING.value,
+            "markdown", _compute_raw_confidence(ca) + 0.2, ConfidenceLevel.MEDIUM.value, ca,
+        )
+        output.status = "markdown"
+        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache, trailing_direction=-1)
+
+    if price_above_resistance and trend.direction == "uptrend" and has_directional_move:
+        events = identify_events(df, tr)
+        output.trading_range = tr
+        output.events = events
+        ca = _build_confidence_axes(events, trend, tr, df, False, current_price)
+        output.phase = _make_phase_result(
+            Phase.MARKUP.value, MarketEnvironment.TRENDING.value,
+            "markup", _compute_raw_confidence(ca) + 0.2, ConfidenceLevel.MEDIUM.value, ca,
+        )
+        output.status = "markup"
+        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache, trailing_direction=1)
+
+    return None
+
+
+def _handle_trending_regime(
+    output: WorkflowOutput, df: pd.DataFrame, trend, env, tr, current_price: float,
+    ts_code: str, enable_llm: bool, use_cache: bool,
+) -> WorkflowOutput | None:
+    """Classify active-trend and trend-consolidation paths."""
+    if env.environment != MarketEnvironment.TRENDING.value:
+        return None
+
+    adx = env.adx_14 if env else 0
+    is_strong_trend = trend.strength == "strong" or adx > 25
+
+    if tr.found:
+        events = identify_events(df, tr)
+        output.trading_range = tr
+        output.events = events
+        is_acc_path = trend.direction == "downtrend" or tr.preceding_trend == "downtrend"
+        ca = _build_confidence_axes(events, trend, tr, df, is_acc_path, current_price)
+
+        price_above_r = current_price > tr.resistance * 1.005
+        price_below_s = current_price < tr.support * 0.995
+        is_bullish = trend.direction == "uptrend" or ca.directional_bias > 0.2
+        is_bearish = trend.direction == "downtrend" or ca.directional_bias < -0.2
+
+        if is_strong_trend and is_bullish and price_above_r:
+            output.phase = _make_phase_result(
+                Phase.MARKUP.value, env.environment, "markup",
+                min(ca.structure_clarity + 0.3, 1.0), ConfidenceLevel.MEDIUM.value, ca,
+            )
+            output.status = "markup"
+        elif is_strong_trend and is_bearish and price_below_s:
+            output.phase = _make_phase_result(
+                Phase.MARKDOWN.value, env.environment, "markdown",
+                min(ca.structure_clarity + 0.3, 1.0), ConfidenceLevel.MEDIUM.value, ca,
+            )
+            output.status = "markdown"
+        else:
+            stype = {"downtrend": "trend_decline", "uptrend": "trend_pullback"}.get(
+                trend.direction, "trend_consolidation",
+            )
+            output.phase = _make_phase_result(
+                Phase.TREND_CONTINUATION_CONSOLIDATION.value, env.environment,
+                stype, ca.wyckoff_validity, ConfidenceLevel.UNLIKELY.value, ca,
+            )
+            output.status = "trend_continuation"
+
+        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+
+    ca = _build_confidence_axes([], trend, tr, df, False, current_price)
+    is_bullish = trend.direction == "uptrend" or ca.directional_bias > 0.2
+
+    if is_strong_trend and is_bullish:
+        output.phase = _make_phase_result(
+            Phase.MARKUP.value, env.environment, "markup",
+            min(ca.structure_clarity + 0.2, 1.0), ConfidenceLevel.MEDIUM.value, ca,
+        )
+        output.status = "markup"
+    else:
+        stype = {"uptrend": "trend_active", "downtrend": "trend_decline"}.get(
+            trend.direction, "trend_consolidation",
+        )
+        output.phase = _make_phase_result(
+            Phase.TREND_CONTINUATION_CONSOLIDATION.value, env.environment,
+            stype, ca.wyckoff_validity, ConfidenceLevel.UNLIKELY.value, ca,
+        )
+        output.status = "trend_active"
+
+    return _post_process(output, df, tr, [], ts_code, enable_llm, use_cache)
+
+
+def _handle_range_regime(
+    output: WorkflowOutput, df: pd.DataFrame, trend, env, tr, current_price: float,
+    ts_code: str, enable_llm: bool, use_cache: bool,
+) -> WorkflowOutput:
+    """Handle non-trending TR and no-structure paths."""
+    if not tr.found:
+        output.status = "no_structure"
+        return output
+
+    output.trading_range = tr
+    events = identify_events(df, tr)
+    output.events = events
+
+    if tr.environment_quality == "noise":
+        ca = _build_confidence_axes(events, trend, tr, df, False, current_price)
+        output.phase = _make_phase_result(
+            Phase.NON_WYCKOFF_RANGE.value, env.environment,
+            "non_wyckoff_range", ca.wyckoff_validity, ConfidenceLevel.UNLIKELY.value, ca,
+        )
+        output.status = "no_wyckoff_structure"
+        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+
+    phase = determine_phase(trend, tr, events, df, env)
+    output.phase = phase
+
+    # L1 features are populated before phase gates so gated outputs remain inspectable.
+    _run_l1_features(output, df, tr, events)
+
+    if phase.current in (Phase.TREND_CONTINUATION_CONSOLIDATION.value, Phase.NON_WYCKOFF_RANGE.value):
+        output.status = "non_wyckoff"
+        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+
+    if phase.current == Phase.AMBIGUOUS.value:
+        output.status = "ambiguous"
+        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+
+    if phase.is_failed:
+        output.status = "failed"
+        output.alternative_interpretation = phase.alternative
+        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+
+    output.status = "complete"
+    output.alternative_interpretation = phase.alternative
+    return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+
+
 # ─── Main Pipeline ──────────────────────────────────────────────────
 
 def run_workflow(ts_code: str, lookback_days: int = 365, use_cache: bool = True, enable_llm: bool = False) -> WorkflowOutput:
@@ -292,149 +477,18 @@ def run_workflow(ts_code: str, lookback_days: int = 365, use_cache: bool = True,
     tr = detect_trading_range(df, trend)
     current_price = float(df["close"].iloc[-1])
 
-    # ─── Pre-gate: significant TR breakout ──────────────────────────
-    if tr.found:
-        adx = env.adx_14 if env else 0
-        has_directional_move = adx > 22 and trend.direction in ("uptrend", "downtrend")
-        price_below_support = current_price < tr.support * 0.97
-        price_above_resistance = current_price > tr.resistance * 1.03
+    pre_gate = _handle_breakout_pre_gate(
+        output, df, trend, env, tr, current_price, ts_code, enable_llm, use_cache,
+    )
+    if pre_gate is not None:
+        return pre_gate
 
-        if price_below_support and trend.direction == "downtrend" and has_directional_move:
-            # Markdown pre-gate
-            events = identify_events(df, tr)
-            output.trading_range = tr
-            output.events = events
-            ca = _build_confidence_axes(events, trend, tr, df, False, current_price)
-            output.phase = _make_phase_result(
-                Phase.MARKDOWN.value, MarketEnvironment.TRENDING.value,
-                "markdown", _compute_raw_confidence(ca) + 0.2, ConfidenceLevel.MEDIUM.value, ca,
-            )
-            output.status = "markdown"
-            return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache, trailing_direction=-1)
+    trending = _handle_trending_regime(
+        output, df, trend, env, tr, current_price, ts_code, enable_llm, use_cache,
+    )
+    if trending is not None:
+        return trending
 
-        elif price_above_resistance and trend.direction == "uptrend" and has_directional_move:
-            # Markup pre-gate
-            events = identify_events(df, tr)
-            output.trading_range = tr
-            output.events = events
-            ca = _build_confidence_axes(events, trend, tr, df, False, current_price)
-            output.phase = _make_phase_result(
-                Phase.MARKUP.value, MarketEnvironment.TRENDING.value,
-                "markup", _compute_raw_confidence(ca) + 0.2, ConfidenceLevel.MEDIUM.value, ca,
-            )
-            output.status = "markup"
-            return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache, trailing_direction=1)
-
-    # ─── TRENDING environment ───────────────────────────────────────
-    if env.environment == MarketEnvironment.TRENDING.value:
-        adx = env.adx_14 if env else 0
-        is_strong_trend = trend.strength == "strong" or adx > 25
-
-        if tr.found:
-            output.trading_range = tr
-            events = identify_events(df, tr)
-            output.events = events
-            is_acc_path = trend.direction == "downtrend" or tr.preceding_trend == "downtrend"
-            ca = _build_confidence_axes(events, trend, tr, df, is_acc_path, current_price)
-
-            price_above_r = current_price > tr.resistance * 1.005
-            price_below_s = current_price < tr.support * 0.995
-            is_bullish = trend.direction == "uptrend" or ca.directional_bias > 0.2
-            is_bearish = trend.direction == "downtrend" or ca.directional_bias < -0.2
-
-            if is_strong_trend and is_bullish and price_above_r:
-                output.phase = _make_phase_result(
-                    Phase.MARKUP.value, env.environment, "markup",
-                    min(ca.structure_clarity + 0.3, 1.0), ConfidenceLevel.MEDIUM.value, ca,
-                )
-                output.status = "markup"
-            elif is_strong_trend and is_bearish and price_below_s:
-                output.phase = _make_phase_result(
-                    Phase.MARKDOWN.value, env.environment, "markdown",
-                    min(ca.structure_clarity + 0.3, 1.0), ConfidenceLevel.MEDIUM.value, ca,
-                )
-                output.status = "markdown"
-            else:
-                _stype = {"downtrend": "trend_decline", "uptrend": "trend_pullback"}.get(trend.direction, "trend_consolidation")
-                output.phase = _make_phase_result(
-                    Phase.TREND_CONTINUATION_CONSOLIDATION.value, env.environment,
-                    _stype, ca.wyckoff_validity, ConfidenceLevel.UNLIKELY.value, ca,
-                )
-                output.status = "trend_continuation"
-
-            return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
-
-        else:
-            # TRENDING but no TR
-            ca = _build_confidence_axes([], trend, tr, df, False, current_price)
-            is_bullish = trend.direction == "uptrend" or ca.directional_bias > 0.2
-
-            if is_strong_trend and is_bullish:
-                output.phase = _make_phase_result(
-                    Phase.MARKUP.value, env.environment, "markup",
-                    min(ca.structure_clarity + 0.2, 1.0), ConfidenceLevel.MEDIUM.value, ca,
-                )
-                output.status = "markup"
-            else:
-                _stype = {"uptrend": "trend_active", "downtrend": "trend_decline"}.get(trend.direction, "trend_consolidation")
-                output.phase = _make_phase_result(
-                    Phase.TREND_CONTINUATION_CONSOLIDATION.value, env.environment,
-                    _stype, ca.wyckoff_validity, ConfidenceLevel.UNLIKELY.value, ca,
-                )
-                output.status = "trend_active"
-
-            return _post_process(output, df, tr, [], ts_code, enable_llm, use_cache)
-
-    # ─── No TR found ───────────────────────────────────────────────
-    if not tr.found:
-        output.status = "no_structure"
-        return output
-
-    # ─── TR quality == noise ───────────────────────────────────────
-    if tr.environment_quality == "noise":
-        output.trading_range = tr
-        events = identify_events(df, tr)
-        output.events = events
-        ca = _build_confidence_axes(events, trend, tr, df, False, current_price)
-        output.phase = _make_phase_result(
-            Phase.NON_WYCKOFF_RANGE.value, env.environment,
-            "non_wyckoff_range", ca.wyckoff_validity, ConfidenceLevel.UNLIKELY.value, ca,
-        )
-        output.status = "no_wyckoff_structure"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
-
-    # ─── Normal TR analysis ────────────────────────────────────────
-    output.trading_range = tr
-    events = identify_events(df, tr)
-    output.events = events
-
-    phase = determine_phase(trend, tr, events, df, env)
-    output.phase = phase
-
-    # L1 features (needed before gates that still show data)
-    output.volume_features = compute_volume_features(df, tr, events)
-    output.structure_features = compute_structure_features(df, tr)
-    output.event_candidates = identify_event_candidates(df, tr)
-
-    # Gate: non-Wyckoff
-    if phase.current in (Phase.TREND_CONTINUATION_CONSOLIDATION.value, Phase.NON_WYCKOFF_RANGE.value):
-        output.status = "non_wyckoff"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
-
-    # Gate: ambiguous
-    if phase.current == Phase.AMBIGUOUS.value:
-        output.status = "ambiguous"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
-
-    # Gate: failed structure
-    if phase.is_failed:
-        output.status = "failed"
-        output.alternative_interpretation = phase.alternative
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
-
-    # ─── Full analysis (Steps 5-7 + L2/L3/L4) ─────────────────────
-    if output.status != "failed":
-        output.status = "complete"
-    output.alternative_interpretation = phase.alternative
-
-    return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+    return _handle_range_regime(
+        output, df, trend, env, tr, current_price, ts_code, enable_llm, use_cache,
+    )
