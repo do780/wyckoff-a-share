@@ -35,7 +35,7 @@ def detect_trading_range(df: pd.DataFrame, trend_result=None, current_price: flo
 
     # 标记每个窗口是否为 TR
     is_tr = []
-    for i in range(window, len(df)):
+    for i in range(window, len(df) + 1):
         segment = df.iloc[i - window:i]
         high = segment["high"].max()
         low = segment["low"].min()
@@ -58,23 +58,23 @@ def detect_trading_range(df: pd.DataFrame, trend_result=None, current_price: flo
                 cur_start = i
             cur_len += 1
         else:
-            if cur_len >= min_duration and cur_len > best_len:
+            if cur_len >= min_duration and cur_len >= best_len:
                 best_start = cur_start
                 best_len = cur_len
             cur_start = -1
             cur_len = 0
 
     # 检查最后一段
-    if cur_len >= min_duration and cur_len > best_len:
+    if cur_len >= min_duration and cur_len >= best_len:
         best_start = cur_start
         best_len = cur_len
 
     if best_start == -1:
         return TRResult()
 
-    # TR 对应的原始数据索引 (偏移 window)
+    # 连续窗口 j 覆盖原始 K 线 [j, j + window)，合并后需包含最后一个窗口尾部。
     tr_start_idx = best_start
-    tr_end_idx = best_start + best_len
+    tr_end_idx = min(len(df), best_start + best_len + window - 1)
     tr_data = df.iloc[tr_start_idx:tr_end_idx]
 
     support = float(tr_data["low"].min())
@@ -125,7 +125,7 @@ def detect_trading_range(df: pd.DataFrame, trend_result=None, current_price: flo
         support=round(support, 2),
         resistance=round(resistance, 2),
         height=round(height, 2),
-        duration_days=best_len,
+        duration_days=len(tr_data),
         preceding_trend=preceding,
         found=True,
         environment_quality=quality,

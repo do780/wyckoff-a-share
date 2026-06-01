@@ -207,7 +207,7 @@ def _set_trailing_invalidation(invalidation, df, current_price, direction):
         if new_price > 0 and new_price < current_price:
             invalidation.price = new_price
             invalidation.reason = f"追踪止损 (近{lookback}日低点 - 1.5ATR)"
-            invalidation.status = "active"
+            invalidation.status = "trailing"
             invalidation.rule = "trailing_stop"
             invalidation.distance_pct = round((new_price - current_price) / current_price * 100, 2)
     else:
@@ -216,7 +216,7 @@ def _set_trailing_invalidation(invalidation, df, current_price, direction):
         if new_price > current_price:
             invalidation.price = new_price
             invalidation.reason = f"追踪止损 (近{lookback}日高点 + 1.5ATR)"
-            invalidation.status = "active"
+            invalidation.status = "trailing"
             invalidation.rule = "trailing_stop"
             invalidation.distance_pct = round((new_price - current_price) / current_price * 100, 2)
 

@@ -228,10 +228,10 @@ if analyze and ts_code:
 
         # --- Invalidation ---
         inv_html = ""
-        if output.invalidation and output.invalidation.status == "active":
+        if output.invalidation and output.invalidation.status in ("active", "trailing"):
             inv = output.invalidation
             cls = "risk" if inv.triggered else "neutral"
-            status_text = "TRIGGERED" if inv.triggered else "ACTIVE"
+            status_text = "TRIGGERED" if inv.triggered else ("TRAILING" if inv.status == "trailing" else "ACTIVE")
             inv_html = f"""
             <span class="{cls}">{status_text}</span><br>
             <span class="label">失效价</span> <span class="value">{inv.price:.2f}</span><br>

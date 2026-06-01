@@ -52,9 +52,9 @@ def assess_invalidation(
 
     # MARKUP: 失效价 = TR 顶部 (突破位)
     elif current == Phase.MARKUP.value:
-        inv_price = tr.support  # 跌回 TR 内
+        inv_price = tr.resistance  # 跌回 TR 内
         reason = "假突破"
-        rule = f"收盘跌回 TR 内 (支撑 {inv_price})"
+        rule = f"收盘跌回 TR 内 (阻力 {inv_price})"
 
     # DISTRIBUTION: 失效价 = UTAD 高点
     elif current == Phase.DISTRIBUTION.value and "UTAD" in event_types:
@@ -65,9 +65,9 @@ def assess_invalidation(
 
     # MARKDOWN: 失效价 = TR 底部 (跌破位)
     elif current == Phase.MARKDOWN.value:
-        inv_price = tr.resistance  # 涨回 TR 内
+        inv_price = tr.support  # 涨回 TR 内
         reason = "假跌破"
-        rule = f"收盘涨回 TR 内 (阻力 {inv_price})"
+        rule = f"收盘涨回 TR 内 (支撑 {inv_price})"
 
     # 默认: Support/Resistance
     elif current in (Phase.ACCUMULATION.value, Phase.TR.value):
