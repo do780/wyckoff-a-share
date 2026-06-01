@@ -11,7 +11,11 @@ wheels/
 
 # API keys & secrets
 llm_config.json
-.env
+.env*
+!.env.example
+
+# Generated artifacts
+graphify-out/
 
 # Cache & index
 .cache/
@@ -27,6 +31,9 @@ resume.md
 # IDE
 .vscode/
 .idea/
+
+# Local docs
+GIT_GUIDE.md
 
 # OS
 .DS_Store
