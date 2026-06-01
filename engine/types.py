@@ -47,6 +47,8 @@ class MarketStructure(str, Enum):
     TREND_CONSOLIDATION = "trend_consolidation"
     TREND_CONTINUATION_CONSOLIDATION = "trend_continuation_consolidation"
     NON_WYCKOFF_RANGE = "non_wyckoff_range"
+    FAILED_ACCUMULATION = "failed_accumulation"
+    FAILED_REDISTRIBUTION = "failed_redistribution"
 
 
 class ConfidenceLevel(str, Enum):
@@ -228,6 +230,9 @@ class PhaseResult:
     confidence_axes: Optional[ConfidenceAxes] = None
     phase_boundaries: list = field(default_factory=list)
     conflicts: list = field(default_factory=list)  # list[ConflictItem]
+
+    def __post_init__(self) -> None:
+        self.confidence = max(0.0, min(1.0, float(self.confidence)))
 
     def to_dict(self) -> dict:
         d = {

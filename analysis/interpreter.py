@@ -61,6 +61,16 @@ STRUCTURE_NARRATIVE = {
         "desc": "下跌后的整理 — 趋势延续形态",
         "icon": "🔄",
     },
+    MarketStructure.FAILED_ACCUMULATION.value: {
+        "label": "吸筹失败 Failed Accumulation",
+        "desc": "吸筹/突破条件失效 — 需要重新评估方向",
+        "icon": "⚠️",
+    },
+    MarketStructure.FAILED_REDISTRIBUTION.value: {
+        "label": "派发失败 Failed Redistribution",
+        "desc": "派发/跌破条件失效 — 需要重新评估方向",
+        "icon": "⚠️",
+    },
     MarketStructure.TREND_PULLBACK.value: {
         "label": "趋势回撤 Trend Pullback",
         "desc": "趋势中的整理 — 非威科夫结构",

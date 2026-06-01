@@ -18,6 +18,22 @@ def _volume_spike(vol: float, avg_vol: float, threshold: float = 2.0) -> bool:
     return bool(vol > avg_vol * threshold)
 
 
+def _volume_base(row: pd.Series, fallback: float) -> float:
+    base = row.get("vol_ma20", fallback)
+    if pd.isna(base) or base <= 0:
+        return fallback
+    return float(base)
+
+
+def _row_volume_spike(row: pd.Series, fallback: float, threshold: float = 2.0) -> bool:
+    return _volume_spike(float(row["vol"]), _volume_base(row, fallback), threshold)
+
+
+def _volume_ratio(row: pd.Series, fallback: float) -> float:
+    base = _volume_base(row, fallback)
+    return float(row["vol"]) / base if base > 0 else 0.0
+
+
 def identify_events(df: pd.DataFrame, tr: TRResult) -> list[WyckoffEvent]:
     """Scan for Wyckoff events within and near the TR."""
     if df.empty or not tr.found:
@@ -25,7 +41,7 @@ def identify_events(df: pd.DataFrame, tr: TRResult) -> list[WyckoffEvent]:
 
     events = []
     df = df.copy()
-    df["vol_ma20"] = df["vol"].rolling(20).mean()
+    df["vol_ma20"] = df["vol"].rolling(20).mean().shift(1)
 
     tr_mask = (df["trade_date"] >= tr.start) & (df["trade_date"] <= tr.end)
     tr_df = df[tr_mask].copy()
@@ -33,7 +49,7 @@ def identify_events(df: pd.DataFrame, tr: TRResult) -> list[WyckoffEvent]:
     if len(tr_df) < 10:
         return []
 
-    avg_vol = df["vol_ma20"].mean()
+    avg_vol = float(df["vol_ma20"].dropna().median()) if df["vol_ma20"].notna().any() else float(df["vol"].mean())
     support = tr.support
     resistance = tr.resistance
     tr_height = tr.height
@@ -60,7 +76,7 @@ def _detect_accumulation_events(
     # First bar with volume > 1.5x AND bullish candle. Signals buying appears.
     ps_candidates = tr_df.head(10)
     for _, row in ps_candidates.iterrows():
-        vol_s = _volume_spike(row["vol"], avg_vol, 1.5)
+        vol_s = _row_volume_spike(row, avg_vol, 1.5)
         is_bullish = row["close"] > row["open"]
         if vol_s and is_bullish:
             events.append(WyckoffEvent(
@@ -74,7 +90,7 @@ def _detect_accumulation_events(
     # ─── SC (Selling Climax) — STRICT: volume AND big candle ───
     sc_candidates = tr_df.head(20)
     for _, row in sc_candidates.iterrows():
-        vol_s = _volume_spike(row["vol"], avg_vol, 1.5)
+        vol_s = _row_volume_spike(row, avg_vol, 1.5)
         is_big_red = (row["close"] < row["open"]) and (
             (row["open"] - row["close"]) / row["open"] > 0.015
         )
@@ -97,18 +113,19 @@ def _detect_accumulation_events(
                     type="AR",
                     date=row["trade_date"].strftime("%Y-%m-%d"),
                     price=round(float(row["high"]), 2),
-                    volume_spike=_volume_spike(row["vol"], avg_vol, 1.5),
+                    volume_spike=_row_volume_spike(row, avg_vol, 1.5),
                 ))
                 break
 
     # ─── ST (Secondary Test) — must make higher low ────────────
-    sc_price = events[0].price if events and events[0].type == "SC" else support
+    sc = next((e for e in events if e.type == "SC"), None)
+    sc_price = sc.price if sc else support
     last_test_low = sc_price  # First test is SC itself
 
     st_candidates = tr_df[tr_df["low"] <= sc_price + tr_height * 0.1]
     for _, row in st_candidates.iterrows():
         if row["trade_date"].strftime("%Y-%m-%d") > (events[-1].date if events else ""):
-            if row["vol"] < avg_vol * 0.8:
+            if row["vol"] < _volume_base(row, avg_vol) * 0.8:
                 st_low = float(row["low"])
                 # Higher-low requirement: ST must not make a lower low than previous test
                 if st_low > last_test_low:
@@ -133,7 +150,7 @@ def _detect_accumulation_events(
                     type="SPRING",
                     date=row["trade_date"].strftime("%Y-%m-%d"),
                     price=round(float(row["low"]), 2),
-                    volume_spike=bool(row["vol"] > avg_vol * 1.2),
+                    volume_spike=_row_volume_spike(row, avg_vol, 1.2),
                 ))
                 break
 
@@ -149,7 +166,7 @@ def _detect_accumulation_events(
                         type="SHAKEOUT",
                         date=row["trade_date"].strftime("%Y-%m-%d"),
                         price=round(float(row["low"]), 2),
-                        volume_spike=bool(row["vol"] > avg_vol * 1.2),
+                        volume_spike=_row_volume_spike(row, avg_vol, 1.2),
                     ))
                     break
 
@@ -157,7 +174,7 @@ def _detect_accumulation_events(
     post_tr = df[df["trade_date"] > tr.end].head(30)
     for _, row in post_tr.iterrows():
         if row["close"] > resistance:
-            vol_s = _volume_spike(row["vol"], avg_vol, 1.3)
+            vol_s = _row_volume_spike(row, avg_vol, 1.3)
             events.append(WyckoffEvent(
                 type="SOS",
                 date=row["trade_date"].strftime("%Y-%m-%d"),
@@ -171,7 +188,7 @@ def _detect_accumulation_events(
         sos_date = pd.to_datetime(events[-1].date)
         lps_candidates = post_tr[post_tr["trade_date"] > sos_date].head(10)
         for _, row in lps_candidates.iterrows():
-            if row["low"] >= resistance * 0.99 and row["vol"] < avg_vol:
+            if row["low"] >= resistance * 0.99 and row["vol"] < _volume_base(row, avg_vol):
                 events.append(WyckoffEvent(
                     type="LPS",
                     date=row["trade_date"].strftime("%Y-%m-%d"),
@@ -191,7 +208,7 @@ def _detect_distribution_events(
     # ─── BC (Buying Climax) — STRICT: volume AND big candle ────
     bc_candidates = tr_df.head(20)
     for _, row in bc_candidates.iterrows():
-        vol_s = _volume_spike(row["vol"], avg_vol, 1.5)
+        vol_s = _row_volume_spike(row, avg_vol, 1.5)
         is_big_green = (row["close"] > row["open"]) and (
             (row["close"] - row["open"]) / row["open"] > 0.015
         )
@@ -215,7 +232,7 @@ def _detect_distribution_events(
                     type="UT",
                     date=row["trade_date"].strftime("%Y-%m-%d"),
                     price=round(float(row["high"]), 2),
-                    volume_spike=bool(row["vol"] > avg_vol * 1.2),
+                    volume_spike=_row_volume_spike(row, avg_vol, 1.2),
                 ))
                 break
 
@@ -230,7 +247,7 @@ def _detect_distribution_events(
                         type="UTAD",
                         date=row["trade_date"].strftime("%Y-%m-%d"),
                         price=round(float(row["high"]), 2),
-                        volume_spike=bool(row["vol"] > avg_vol * 1.3),
+                        volume_spike=_row_volume_spike(row, avg_vol, 1.3),
                     ))
                     break
 
@@ -238,7 +255,7 @@ def _detect_distribution_events(
     post_tr = df[df["trade_date"] > tr.end].head(30)
     for _, row in post_tr.iterrows():
         if row["close"] < support:
-            vol_s = _volume_spike(row["vol"], avg_vol, 1.3)
+            vol_s = _row_volume_spike(row, avg_vol, 1.3)
             events.append(WyckoffEvent(
                 type="SOW",
                 date=row["trade_date"].strftime("%Y-%m-%d"),
@@ -252,7 +269,7 @@ def _detect_distribution_events(
         sow_date = pd.to_datetime(events[-1].date)
         lpsy_candidates = post_tr[post_tr["trade_date"] > sow_date].head(10)
         for _, row in lpsy_candidates.iterrows():
-            if row["high"] <= support * 1.01 and row["vol"] < avg_vol:
+            if row["high"] <= support * 1.01 and row["vol"] < _volume_base(row, avg_vol):
                 events.append(WyckoffEvent(
                     type="LPSY",
                     date=row["trade_date"].strftime("%Y-%m-%d"),
@@ -274,7 +291,7 @@ def identify_event_candidates(
         return []
 
     df = df.copy()
-    df["vol_ma20"] = df["vol"].rolling(20).mean()
+    df["vol_ma20"] = df["vol"].rolling(20).mean().shift(1)
 
     tr_mask = (df["trade_date"] >= tr.start) & (df["trade_date"] <= tr.end)
     tr_df = df[tr_mask]
@@ -282,7 +299,7 @@ def identify_event_candidates(
     if len(tr_df) < 10:
         return []
 
-    avg_vol = df["vol_ma20"].mean()
+    avg_vol = float(df["vol_ma20"].dropna().median()) if df["vol_ma20"].notna().any() else float(df["vol"].mean())
     support = tr.support
     resistance = tr.resistance
 
@@ -290,7 +307,7 @@ def identify_event_candidates(
 
     # ─── possible_SC: vol > 1.2x OR big red candle (lower bar) ───
     for _, row in tr_df.head(20).iterrows():
-        vol_soft = row["vol"] > avg_vol * 1.2
+        vol_soft = _row_volume_spike(row, avg_vol, 1.2)
         is_big_red = (row["close"] < row["open"]) and (
             (row["open"] - row["close"]) / row["open"] > 0.01
         )
@@ -306,13 +323,13 @@ def identify_event_candidates(
                 date=row["trade_date"].strftime("%Y-%m-%d"),
                 price=round(float(row["low"]), 2),
                 volume_spike=bool(vol_soft),
-                reasoning=f"vol_ratio={row['vol']/avg_vol:.1f}x, candle_pct={abs(row['close']-row['open'])/row['open']*100:.1f}%",
+                reasoning=f"vol_ratio={_volume_ratio(row, avg_vol):.1f}x, candle_pct={abs(row['close']-row['open'])/row['open']*100:.1f}%",
             ))
             break
 
     # ─── possible_BC: vol > 1.2x OR big green candle ─────────────
     for _, row in tr_df.head(20).iterrows():
-        vol_soft = row["vol"] > avg_vol * 1.2
+        vol_soft = _row_volume_spike(row, avg_vol, 1.2)
         is_big_green = (row["close"] > row["open"]) and (
             (row["close"] - row["open"]) / row["open"] > 0.01
         )
@@ -328,7 +345,7 @@ def identify_event_candidates(
                 date=row["trade_date"].strftime("%Y-%m-%d"),
                 price=round(float(row["high"]), 2),
                 volume_spike=bool(vol_soft),
-                reasoning=f"vol_ratio={row['vol']/avg_vol:.1f}x, candle_pct={abs(row['close']-row['open'])/row['open']*100:.1f}%",
+                reasoning=f"vol_ratio={_volume_ratio(row, avg_vol):.1f}x, candle_pct={abs(row['close']-row['open'])/row['open']*100:.1f}%",
             ))
             break
 
@@ -343,7 +360,7 @@ def identify_event_candidates(
                     confidence=0.35,
                     date=row["trade_date"].strftime("%Y-%m-%d"),
                     price=round(float(row["low"]), 2),
-                    volume_spike=bool(row["vol"] > avg_vol * 1.1),
+                    volume_spike=_row_volume_spike(row, avg_vol, 1.1),
                     reasoning=f"break_below_support_by={abs(row['low']-support)/support*100:.1f}%, recovered within 3 bars",
                 ))
                 break
@@ -359,7 +376,7 @@ def identify_event_candidates(
                     confidence=0.3,
                     date=row["trade_date"].strftime("%Y-%m-%d"),
                     price=round(float(row["high"]), 2),
-                    volume_spike=bool(row["vol"] > avg_vol * 1.1),
+                    volume_spike=_row_volume_spike(row, avg_vol, 1.1),
                     reasoning=f"break_above_resistance_by={abs(row['high']-resistance)/resistance*100:.1f}%, reversed within 3 bars",
                 ))
                 break
@@ -368,7 +385,7 @@ def identify_event_candidates(
     post_tr = df[df["trade_date"] > tr.end].head(30)
     for _, row in post_tr.iterrows():
         if row["close"] > resistance * 0.99:
-            vol_soft = row["vol"] > avg_vol * 1.1
+            vol_soft = _row_volume_spike(row, avg_vol, 1.1)
             conf = 0.35 if vol_soft else 0.25
             candidates.append(EventCandidate(
                 type="possible_SOS",
@@ -383,7 +400,7 @@ def identify_event_candidates(
     # ─── possible_SOW: post-TR close below support, softer ───────
     for _, row in post_tr.iterrows():
         if row["close"] < support * 1.01:
-            vol_soft = row["vol"] > avg_vol * 1.1
+            vol_soft = _row_volume_spike(row, avg_vol, 1.1)
             conf = 0.35 if vol_soft else 0.25
             candidates.append(EventCandidate(
                 type="possible_SOW",
