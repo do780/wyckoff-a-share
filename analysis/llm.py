@@ -5,37 +5,76 @@ Reads config from llm_config.json. Graceful fallback if unavailable.
 """
 
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 from engine.cache import _NumpyEncoder
 from engine.types import ContextDocument, LLMReasoningResult
 
 CONFIG_PATH = Path(__file__).parent.parent / "llm_config.json"
+DEFAULT_CONFIG = {
+    "api_key": "",
+    "base_url": "",
+    "model": "mimo-v2-pro",
+    "max_tokens": 512,
+}
+ENV_OVERRIDES = {
+    "api_key": "LLM_API_KEY",
+    "base_url": "LLM_BASE_URL",
+    "model": "LLM_MODEL",
+    "max_tokens": "LLM_MAX_TOKENS",
+}
 
 
 def load_llm_config() -> dict:
     """Load LLM config from llm_config.json, fallback to defaults."""
-    defaults = {
-        "api_key": "",
-        "base_url": "",
-        "model": "mimo-v2-pro",
-        "max_tokens": 512,
-    }
+    config = DEFAULT_CONFIG.copy()
     if CONFIG_PATH.exists():
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            defaults.update(saved)
+            if isinstance(saved, dict):
+                config.update(saved)
         except (json.JSONDecodeError, OSError):
             pass
-    return defaults
+
+    for key, env_name in ENV_OVERRIDES.items():
+        value = os.environ.get(env_name)
+        if value in (None, ""):
+            continue
+        if key == "max_tokens":
+            try:
+                config[key] = int(value)
+            except ValueError:
+                continue
+        else:
+            config[key] = value
+
+    return config
 
 
 def save_llm_config(config: dict) -> None:
     """Save LLM config to llm_config.json."""
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+    CONFIG_PATH.parent.mkdir(exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=CONFIG_PATH.parent,
+            prefix=f"{CONFIG_PATH.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_name = f.name
+            json.dump(config, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_name, CONFIG_PATH)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 # ─── Preprocessing ─────────────────────────────────────────────────

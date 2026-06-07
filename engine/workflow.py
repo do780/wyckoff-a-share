@@ -57,7 +57,7 @@ def _compute_raw_confidence(ca: ConfidenceAxes) -> float:
 
 def _post_process(
     output: WorkflowOutput, df: pd.DataFrame, tr, events, ts_code: str,
-    enable_llm: bool, use_cache: bool, trailing_direction: int = 0,
+    lookback_days: int, enable_llm: bool, use_cache: bool, trailing_direction: int = 0,
 ) -> WorkflowOutput:
     """Shared post-processing: Steps 5-10 + cache.
 
@@ -69,7 +69,7 @@ def _post_process(
     _run_projection_and_invalidation(output, df, tr, events, trailing_direction)
     _run_l1_features(output, df, tr, events)
     _run_context_layers(output, ts_code, enable_llm)
-    _finalize_output(output, ts_code, use_cache)
+    _finalize_output(output, ts_code, lookback_days, enable_llm, use_cache)
     return output
 
 
@@ -148,10 +148,16 @@ def _run_context_layers(output: WorkflowOutput, ts_code: str, enable_llm: bool) 
         output.llm_reasoning = reason_with_llm(output.context_document, ts_code)
 
 
-def _finalize_output(output: WorkflowOutput, ts_code: str, use_cache: bool) -> None:
+def _finalize_output(
+    output: WorkflowOutput,
+    ts_code: str,
+    lookback_days: int,
+    enable_llm: bool,
+    use_cache: bool,
+) -> None:
     _apply_weekly_risk_penalty(output)
     if use_cache:
-        save_cache(ts_code, output)
+        save_cache(ts_code, output, lookback_days=lookback_days, enable_llm=enable_llm)
 
 
 def _make_phase_result(
@@ -253,7 +259,7 @@ def _set_trailing_invalidation(invalidation, df, current_price, direction):
 
 def _handle_breakout_pre_gate(
     output: WorkflowOutput, df: pd.DataFrame, trend, env, tr, current_price: float,
-    ts_code: str, enable_llm: bool, use_cache: bool,
+    ts_code: str, lookback_days: int, enable_llm: bool, use_cache: bool,
 ) -> WorkflowOutput | None:
     """Handle decisive breakouts before the normal regime-specific flow."""
     if not tr.found:
@@ -274,7 +280,7 @@ def _handle_breakout_pre_gate(
             "markdown", _compute_raw_confidence(ca) + 0.2, ConfidenceLevel.MEDIUM.value, ca,
         )
         output.status = "markdown"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache, trailing_direction=-1)
+        return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache, trailing_direction=-1)
 
     if price_above_resistance and trend.direction == "uptrend" and has_directional_move:
         events = identify_events(df, tr)
@@ -286,14 +292,14 @@ def _handle_breakout_pre_gate(
             "markup", _compute_raw_confidence(ca) + 0.2, ConfidenceLevel.MEDIUM.value, ca,
         )
         output.status = "markup"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache, trailing_direction=1)
+        return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache, trailing_direction=1)
 
     return None
 
 
 def _handle_trending_regime(
     output: WorkflowOutput, df: pd.DataFrame, trend, env, tr, current_price: float,
-    ts_code: str, enable_llm: bool, use_cache: bool,
+    ts_code: str, lookback_days: int, enable_llm: bool, use_cache: bool,
 ) -> WorkflowOutput | None:
     """Classify active-trend and trend-consolidation paths."""
     if env.environment != MarketEnvironment.TRENDING.value:
@@ -336,7 +342,7 @@ def _handle_trending_regime(
             )
             output.status = "trend_continuation"
 
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+        return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache)
 
     ca = _build_confidence_axes([], trend, tr, df, False, current_price)
     is_bullish = trend.direction == "uptrend" or ca.directional_bias > 0.2
@@ -357,12 +363,12 @@ def _handle_trending_regime(
         )
         output.status = "trend_active"
 
-    return _post_process(output, df, tr, [], ts_code, enable_llm, use_cache)
+    return _post_process(output, df, tr, [], ts_code, lookback_days, enable_llm, use_cache)
 
 
 def _handle_range_regime(
     output: WorkflowOutput, df: pd.DataFrame, trend, env, tr, current_price: float,
-    ts_code: str, enable_llm: bool, use_cache: bool,
+    ts_code: str, lookback_days: int, enable_llm: bool, use_cache: bool,
 ) -> WorkflowOutput:
     """Handle non-trending TR and no-structure paths."""
     if not tr.found:
@@ -380,7 +386,7 @@ def _handle_range_regime(
             "non_wyckoff_range", ca.wyckoff_validity, ConfidenceLevel.UNLIKELY.value, ca,
         )
         output.status = "no_wyckoff_structure"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+        return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache)
 
     phase = determine_phase(trend, tr, events, df, env)
     output.phase = phase
@@ -390,20 +396,20 @@ def _handle_range_regime(
 
     if phase.current in (Phase.TREND_CONTINUATION_CONSOLIDATION.value, Phase.NON_WYCKOFF_RANGE.value):
         output.status = "non_wyckoff"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+        return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache)
 
     if phase.current == Phase.AMBIGUOUS.value:
         output.status = "ambiguous"
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+        return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache)
 
     if phase.is_failed:
         output.status = "failed"
         output.alternative_interpretation = phase.alternative
-        return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+        return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache)
 
     output.status = "complete"
     output.alternative_interpretation = phase.alternative
-    return _post_process(output, df, tr, events, ts_code, enable_llm, use_cache)
+    return _post_process(output, df, tr, events, ts_code, lookback_days, enable_llm, use_cache)
 
 
 # ─── Main Pipeline ──────────────────────────────────────────────────
@@ -424,7 +430,7 @@ def run_workflow(ts_code: str, lookback_days: int = 365, use_cache: bool = True,
     """
     # ─── Cache check ────────────────────────────────────────────────
     if use_cache:
-        cached = get_cached(ts_code)
+        cached = get_cached(ts_code, lookback_days=lookback_days, enable_llm=enable_llm)
         if cached is not None:
             skip_cache = False
             if enable_llm:
@@ -478,17 +484,17 @@ def run_workflow(ts_code: str, lookback_days: int = 365, use_cache: bool = True,
     current_price = float(df["close"].iloc[-1])
 
     pre_gate = _handle_breakout_pre_gate(
-        output, df, trend, env, tr, current_price, ts_code, enable_llm, use_cache,
+        output, df, trend, env, tr, current_price, ts_code, lookback_days, enable_llm, use_cache,
     )
     if pre_gate is not None:
         return pre_gate
 
     trending = _handle_trending_regime(
-        output, df, trend, env, tr, current_price, ts_code, enable_llm, use_cache,
+        output, df, trend, env, tr, current_price, ts_code, lookback_days, enable_llm, use_cache,
     )
     if trending is not None:
         return trending
 
     return _handle_range_regime(
-        output, df, trend, env, tr, current_price, ts_code, enable_llm, use_cache,
+        output, df, trend, env, tr, current_price, ts_code, lookback_days, enable_llm, use_cache,
     )

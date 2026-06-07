@@ -5,6 +5,7 @@
 
 import json
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -26,22 +27,37 @@ class _NumpyEncoder(json.JSONEncoder):
 
 
 CACHE_DIR = Path(__file__).parent.parent / ".cache"
+CACHE_SCHEMA_VERSION = "v2"
 
 
-def _cache_key(ts_code: str) -> str:
+def _cache_key(
+    ts_code: str,
+    lookback_days: int | None = None,
+    enable_llm: bool = False,
+) -> str:
     today = datetime.now().strftime("%Y%m%d")
     safe_code = ts_code.replace(".", "_")
-    return f"{safe_code}_{today}"
+    lookback_part = f"lb{lookback_days}" if lookback_days is not None else "lbdefault"
+    llm_part = "llm" if enable_llm else "base"
+    return f"{safe_code}_{today}_{lookback_part}_{llm_part}_{CACHE_SCHEMA_VERSION}"
 
 
-def _cache_path(ts_code: str) -> Path:
+def _cache_path(
+    ts_code: str,
+    lookback_days: int | None = None,
+    enable_llm: bool = False,
+) -> Path:
     CACHE_DIR.mkdir(exist_ok=True)
-    return CACHE_DIR / f"{_cache_key(ts_code)}.json"
+    return CACHE_DIR / f"{_cache_key(ts_code, lookback_days, enable_llm)}.json"
 
 
-def get_cached(ts_code: str) -> WorkflowOutput | None:
+def get_cached(
+    ts_code: str,
+    lookback_days: int | None = None,
+    enable_llm: bool = False,
+) -> WorkflowOutput | None:
     """读取今日缓存, 无则返回 None."""
-    path = _cache_path(ts_code)
+    path = _cache_path(ts_code, lookback_days, enable_llm)
     if not path.exists():
         return None
 
@@ -49,15 +65,35 @@ def get_cached(ts_code: str) -> WorkflowOutput | None:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         return _dict_to_output(data)
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, KeyError, TypeError, OSError):
         return None
 
 
-def save_cache(ts_code: str, output: WorkflowOutput) -> None:
+def save_cache(
+    ts_code: str,
+    output: WorkflowOutput,
+    lookback_days: int | None = None,
+    enable_llm: bool = False,
+) -> None:
     """保存分析结果到缓存文件."""
-    path = _cache_path(ts_code)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(output.to_dict(), f, ensure_ascii=False, indent=2, cls=_NumpyEncoder)
+    path = _cache_path(ts_code, lookback_days, enable_llm)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f"{path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_name = f.name
+            json.dump(output.to_dict(), f, ensure_ascii=False, indent=2, cls=_NumpyEncoder)
+            f.write("\n")
+        os.replace(tmp_name, path)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def clear_old_cache() -> int:

@@ -60,5 +60,5 @@ wyckoff-a-share/
 - Data providers use structural typing protocol (`data/provider.py`) — no ABC inheritance
 - Engine steps are pure functions: input dataclass → output dataclass, no side effects
 - Chinese UI text in `analysis/interpreter.py`; English code/identifiers throughout
-- Cache: `.cache/` directory, keyed by `{ts_code}_{YYYYMMDD}`
+- Cache: `.cache/` directory, keyed by symbol, date, lookback window, LLM mode, and cache schema version
 - LLM config: `llm_config.json` (gitignored, auto-created by app sidebar)
