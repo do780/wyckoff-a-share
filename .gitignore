@@ -16,6 +16,9 @@ llm_config.json
 
 # Generated artifacts
 graphify-out/
+*.sqlite
+*.sqlite3
+*.db
 
 # Cache & index
 .cache/

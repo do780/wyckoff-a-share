@@ -4,3 +4,5 @@ pandas
 numpy
 asharehub
 anthropic
+redis
+flask
